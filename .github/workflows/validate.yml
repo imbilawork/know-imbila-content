@@ -1,0 +1,91 @@
+name: Validate Content
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate front matter
+        run: |
+          echo "Checking front matter in all .md files..."
+          ERRORS=0
+          CHECKED=0
+
+          for f in $(find . -name "*.md" -not -path "./_templates/*" -not -name "README.md" -not -name "CONTRIBUTING.md"); do
+            CHECKED=$((CHECKED + 1))
+
+            # Check file starts with ---
+            if ! head -1 "$f" | grep -q "^---$"; then
+              echo "✗ $f — missing front matter"
+              ERRORS=$((ERRORS + 1))
+              continue
+            fi
+
+            # Extract front matter
+            FM=$(sed -n '/^---$/,/^---$/p' "$f" | tail -n +2 | head -n -1)
+
+            # Required fields
+            for field in title description date author access_tier topics; do
+              if ! echo "$FM" | grep -q "^${field}:"; then
+                echo "✗ $f — missing required field: $field"
+                ERRORS=$((ERRORS + 1))
+              fi
+            done
+
+            # Validate access_tier value
+            TIER=$(echo "$FM" | grep "^access_tier:" | sed 's/access_tier: *"\?\([^"]*\)"\?/\1/')
+            if [[ -n "$TIER" && "$TIER" != "free" && "$TIER" != "email" && "$TIER" != "paid" ]]; then
+              echo "✗ $f — invalid access_tier: $TIER (must be free, email, or paid)"
+              ERRORS=$((ERRORS + 1))
+            fi
+
+            # Check title length
+            TITLE=$(echo "$FM" | grep "^title:" | sed 's/title: *"\?\([^"]*\)"\?/\1/')
+            if [[ ${#TITLE} -gt 80 ]]; then
+              echo "⚠ $f — title over 80 chars (${#TITLE})"
+            fi
+          done
+
+          echo ""
+          echo "Checked $CHECKED files, found $ERRORS errors."
+          if [[ $ERRORS -gt 0 ]]; then
+            exit 1
+          fi
+          echo "✓ All content validated."
+
+      - name: Check for broken internal links
+        run: |
+          echo "Checking for broken internal links..."
+          ERRORS=0
+          for f in $(find . -name "*.md" -not -path "./_templates/*"); do
+            # Find markdown links to local files
+            for link in $(grep -oP '\]\((?!http)([^)]+)\)' "$f" | sed 's/\](\(.*\))/\1/' | grep -v '#'); do
+              if [[ ! -f "$link" && ! -f "${link}.md" ]]; then
+                echo "⚠ $f — possible broken link: $link"
+              fi
+            done
+          done
+          echo "✓ Link check complete."
+
+  # Trigger site rebuild when content merges to main
+  trigger-rebuild:
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    steps:
+      - name: Trigger know.imbila.ai rebuild
+        run: |
+          curl -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.SITE_REPO_TOKEN }}" \
+            https://api.github.com/repos/imbilawork/know.imbila.ai/dispatches \
+            -d '{"event_type":"content-updated","client_payload":{"repo":"know-imbila-content","ref":"${{ github.sha }}"}}'
+        # Requires a GitHub PAT stored as SITE_REPO_TOKEN with repo scope
+        # This triggers the repository_dispatch event on the site repo
